@@ -1,0 +1,146 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push on a pull request kills the run it makes obsolete instead of
+# letting both run to the end. Runs on main and on tags finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The everyday check runs on the self-hosted runner on tranoserver
+  # (docs/ci-self-hosted.md): no hosted minutes, warm caches. It covers
+  # the Linux build of the workspace; the Windows build is checked by
+  # check-windows below.
+  check:
+    runs-on: [self-hosted, linux, x64, vasistas, tranoserver]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # Windows is the primary platform, but tranoserver runs Ubuntu, so this
+  # job stays on a hosted runner and only runs where it matters most:
+  # main, tags and manual runs. Pull requests get the Linux check and
+  # the Android job; a Windows-only break is caught on merge to main,
+  # or earlier with a manual run.
+  check-windows:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  android:
+    runs-on: [self-hosted, linux, x64, vasistas, tranoserver]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - run: scripts/android.sh
+      - run: gradle :vasistas:lintRelease :example:assembleDebug
+        working-directory: android
+      # The end-to-end test, on an emulator with hardware acceleration.
+      # On tranoserver the runner user is in the kvm group (see
+      # scripts/ci/install-runner.sh); fail loudly rather than crawl
+      # through an unaccelerated emulator.
+      - name: KVM must be usable
+        run: |
+          test -r /dev/kvm -a -w /dev/kvm || {
+            echo "::error::/dev/kvm is not readable and writable by the runner user; add it to the kvm group and restart the runner service"
+            ls -l /dev/kvm || true
+            exit 1
+          }
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: medium_tablet
+          script: |
+            adb shell "wm size 1280x800; wm density 160; locksettings set-disabled true; svc power stayon true"
+            SLOW=3 SHOTS=shots python3 -u tests/android/run.py
+      # What Vasistas draws, to look at: only the test applications are in it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-overlays
+          path: shots
+          retention-days: 7
+
+  # A tag vX.Y.Z publishes vasistas.exe with its licenses, the MCP bundle
+  # (.mcpb) and the server.json to publish in the MCP Registry
+  # (mcp-publisher publish, see docs/install.md). Tags are rare, so the
+  # release stays on a hosted Windows runner.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - run: cargo build --release --locked -p vasistas-cli
+      - run: cargo about generate --fail about.hbs -o THIRD-PARTY-LICENSES.html
+      # The one-click bundle for MCP clients and its registry entry.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pwsh scripts/package.ps1 -Exe target/release/vasistas.exe -OutDir dist
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "vasistas-${{ github.ref_name }}-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/release/vasistas.exe, README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE, NOTICE, THIRD-PARTY-LICENSES.html $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            vasistas-*.zip
+            vasistas-*.zip.sha256
+            dist/vasistas-*.mcpb
+            dist/vasistas-*.mcpb.sha256
+            dist/server.json
